@@ -1,6 +1,9 @@
+import yaml
 import json
 import gc
 import csv
+import os
+import random
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +13,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Subset
 from torch_geometric.loader import DataLoader
-import os, random
 
 import matplotlib.pyplot as plt
 
@@ -19,15 +21,10 @@ from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, f1_score,
-    confusion_matrix, ConfusionMatrixDisplay, classification_report
+    confusion_matrix, ConfusionMatrixDisplay, classification_report,
 )
 
 
-
-
-# ---------------------------
-# Utilities
-# ---------------------------
 class ListDataset(torch.utils.data.Dataset):
     def __init__(self, items):
         self.items = list(items)
@@ -39,7 +36,6 @@ class ListDataset(torch.utils.data.Dataset):
         return self.items[idx]
 
 
-
 @dataclass
 class FitResult:
     best_epoch: int
@@ -48,9 +44,6 @@ class FitResult:
     paths: dict
 
 
-# ---------------------------
-# Main trainer 
-# ---------------------------
 class NUTMEGTrainer:
 
     def _apply_seed(self):
@@ -60,53 +53,46 @@ class NUTMEGTrainer:
         np.random.seed(seed)
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True)
-
         self._log(f"[seed] seed={seed}")
         return seed
 
     def __init__(self, cfg: dict, dataset, model_ctor, device=None, run_name=None, results_root: str = None):
         self.cfg = cfg
-        self.dataset = dataset            
+        self.dataset = dataset
         self.model_ctor = model_ctor
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        base_name = run_name or "default_run"
-        self.run_id = f"{base_name}"
-        
+        self.run_id = f"{run_name or 'default_run'}"
         results_root = Path(results_root) if results_root else Path("results")
 
         self.plots_dir = results_root / "plots" / self.run_id
         self.train_dir = results_root / "training" / self.run_id
         self.plots_dir.mkdir(parents=True, exist_ok=True)
         self.train_dir.mkdir(parents=True, exist_ok=True)
-
         self.log_path = self.train_dir / "train.log.txt"
 
-        # scalers
-        self.scaler_tf = StandardScaler()
-        self.scaler_gene = StandardScaler()
-        self.scaler_cre = StandardScaler()
+        # One scaler per node type
+        self.scalers = {}
 
-        # objects
         self.model = None
         self.criterion = None
         self.optimizer = None
 
-        # tracking
         self.history = []
         self.best_state_dict = None
         self.best_epoch = -1
 
     @classmethod
-    def initialize(cls, *, json_path: str, dataset, model_ctor, device=None, run_name=None, results_root: str = None):
-        with open(json_path, "r") as f:
-            cfg = json.load(f)
-        obj = cls(cfg=cfg, dataset=dataset, model_ctor=model_ctor, device=device, run_name=run_name, results_root=results_root)
-        (obj.train_dir / "params.used.json").write_text(Path(json_path).read_text(encoding="utf-8"), encoding="utf-8")
+    def initialize(cls, *, config_path: str, dataset, model_ctor, device=None, run_name=None, results_root: str = None):
+        text = Path(config_path).read_text(encoding="utf-8")
+        cfg = yaml.safe_load(text)
+
+        obj = cls(cfg=cfg, dataset=dataset, model_ctor=model_ctor, device=device,
+                  run_name=run_name, results_root=results_root)
+        (obj.train_dir / "params.used.yml").write_text(text, encoding="utf-8")
         obj._apply_seed()
         obj._build_model()
         return obj
@@ -116,10 +102,32 @@ class NUTMEGTrainer:
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(str(msg) + "\n")
 
-    def _infer_num_genes(self):
-        if not hasattr(self.dataset, "gene_node_names"):
-            raise ValueError("Base dataset must have gene_node_names to infer num_genes")
-        return int(len(self.dataset.gene_node_names))
+    # ---------------- graph schema ----------------
+    def _target_node_types(self):
+        """graph.target_node_types: "all", a list of types, or a single type name."""
+        base_types = [str(t) for t in self.dataset.base_graph.node_types]
+        gcfg = self.cfg["graph"]
+        spec = gcfg.get("target_node_types", gcfg.get("target_node_type", "all"))
+
+        if spec is None or (isinstance(spec, str) and spec.lower() == "all"):
+            types = base_types
+        elif isinstance(spec, str):
+            types = [spec]
+        else:
+            types = [str(t) for t in spec]
+
+        missing = [t for t in types if t not in base_types]
+        if missing:
+            raise ValueError(f"Target node types not in graph: {missing}. Available: {base_types}")
+        if not types:
+            raise ValueError("No target node types selected")
+        return types
+
+    def _infer_num_targets(self):
+        return {t: int(self.dataset.base_graph[t].num_nodes) for t in self._target_node_types()}
+
+    def _target_global_ids(self):
+        return {t: self.dataset.base_graph[t].global_id.tolist() for t in self._target_node_types()}
 
     def _infer_num_classes_from_ds(self, ds):
         ys = [int(ds[i].y.item()) for i in range(len(ds))]
@@ -133,93 +141,60 @@ class NUTMEGTrainer:
             except Exception:
                 pass
         return [str(i) for i in range(num_classes)]
-    
+
     def _model_kwargs(self, *, num_classes: int):
         mcfg = dict(self.cfg["model"])
+        gcfg = dict(self.cfg["graph"])
+
+        edge_types = gcfg.get("edge_types")
+        if edge_types is None:
+            edge_types = list(self.dataset.base_graph.edge_types)
+
         return dict(
             hidden_dim=int(mcfg["hidden_dim"]),
             num_classes=int(num_classes),
-            num_genes=self._infer_num_genes(),
-            mode=str(mcfg.get("mode", "multiome")),          
+            num_targets=self._infer_num_targets(),
+            node_types=list(self.dataset.base_graph.node_types),
+            edge_types=edge_types,
+            target_node_types=self._target_node_types(),
+            num_layers=int(gcfg.get("num_layers", 2)),
             heads=int(mcfg.get("heads", 1)),
             dropout=float(mcfg.get("dropout", 0.0)),
-            per_gene_hidden=int(mcfg["per_gene_hidden"]),
-            include_presence_bit=bool(mcfg.get("include_presence_bit", True)),
-            return_intermediates=bool(mcfg.get("return_intermediates", False)),
+            per_target_hidden=int(mcfg["per_target_hidden"]),
+            target_global_ids=self._target_global_ids(),
         )
 
     def _build_model(self):
-        ys = [int(self.dataset[i].y.item())
-              for i in range(len(self.dataset))
+        ys = [int(self.dataset[i].y.item()) for i in range(len(self.dataset))
               if hasattr(self.dataset[i], "y")]
         num_classes = int(max(ys)) + 1 if ys else 2
 
         self.model = self.model_ctor(**self._model_kwargs(num_classes=num_classes)).to(self.device)
 
         self._log(f"[init] run_id={self.run_id} device={self.device}")
-        self._log(f"[init] num_genes={self._infer_num_genes()} (num_classes initial={num_classes})")
-    
-    # --------------------------
-    # Scalers (fit on a dataset)
-    # --------------------------
+        self._log(f"[init] targets={self._infer_num_targets()} (num_classes initial={num_classes})")
+
+    # ---------------- scaling ----------------
     def fit_scalers(self, train_ds):
-        X_tf_list, X_gene_list, X_cre_list = [], [], []
+        values = {}
         for i in range(len(train_ds)):
             g = train_ds[i]
+            for t in g.node_types:
+                x = g[t].x.cpu().numpy()
+                if x.shape[0] > 0 and x.shape[1] > 0:
+                    values.setdefault(t, []).append(x)
 
-            if hasattr(g["gene"], "tf_feats") and hasattr(g["gene"], "is_tf"):
-                tf = g["gene"].tf_feats.cpu().numpy()
-                m = g["gene"].is_tf.cpu().numpy().astype(bool)
-                if tf.shape[1] > 0 and m.any():
-                    X_tf_list.append(tf[m])
-
-            if hasattr(g["gene"], "gene_feats") and hasattr(g["gene"], "is_target"):
-                ge = g["gene"].gene_feats.cpu().numpy()
-                m = g["gene"].is_target.cpu().numpy().astype(bool)
-                if ge.shape[1] > 0 and m.any():
-                    X_gene_list.append(ge[m])
-
-            if hasattr(g["cre"], "x"):
-                cx = g["cre"].x.cpu().numpy()
-                if cx.shape[1] > 0:
-                    X_cre_list.append(cx)
-
-        if X_tf_list:
-            self.scaler_tf.fit(np.vstack(X_tf_list))
-        if X_gene_list:
-            self.scaler_gene.fit(np.vstack(X_gene_list))
-        if X_cre_list:
-            self.scaler_cre.fit(np.vstack(X_cre_list))
-
-        self._log(f"[scalers] fitted on train_ds len={len(train_ds)}")
+        self.scalers = {t: StandardScaler().fit(np.vstack(xs)) for t, xs in values.items()}
+        self._log(f"[scalers] fitted on train_ds len={len(train_ds)} "
+                  f"for node types={sorted(self.scalers)}")
         return self
-    
-    def _scaler_is_fitted(self, scaler) -> bool:
-            return hasattr(scaler, "mean_")
 
     def transform_graph_with_scalers(self, g):
-        if hasattr(g["gene"], "tf_feats") and hasattr(g["gene"], "is_tf") and g["gene"].tf_feats.numel() > 0:
-            tf = g["gene"].tf_feats.cpu().numpy()
-            m = g["gene"].is_tf.cpu().numpy().astype(bool)
-            tf_scaled = tf.copy()
-            if m.any():
-                tf_scaled[m] = self.scaler_tf.transform(tf[m])
-            tf_scaled[~m] = 0.0
-            g["gene"].tf_feats = torch.tensor(tf_scaled, dtype=torch.float, device=g["gene"].tf_feats.device)
-
-        if hasattr(g["gene"], "gene_feats") and hasattr(g["gene"], "is_target") and g["gene"].gene_feats.numel() > 0:
-            ge = g["gene"].gene_feats.cpu().numpy()
-            m = g["gene"].is_target.cpu().numpy().astype(bool)
-            ge_scaled = ge.copy()
-            if m.any():
-                ge_scaled[m] = self.scaler_gene.transform(ge[m])
-            ge_scaled[~m] = 0.0
-            g["gene"].gene_feats = torch.tensor(ge_scaled, dtype=torch.float, device=g["gene"].gene_feats.device)
-
-        if hasattr(g["cre"], "x") and g["cre"].x.numel() > 0 and self._scaler_is_fitted(self.scaler_cre):
-            cx = g["cre"].x.cpu().numpy()
-            g["cre"].x = torch.tensor(self.scaler_cre.transform(cx), dtype=torch.float, device=g["cre"].x.device)
-
+        for t in g.node_types:
+            if t in self.scalers and g[t].x.numel() > 0:
+                x = g[t].x.cpu().numpy()
+                g[t].x = torch.tensor(self.scalers[t].transform(x),
+                                      dtype=torch.float, device=g[t].x.device)
         return g
 
     def _materialize_graphs_from_ds(self, ds):
@@ -230,9 +205,7 @@ class NUTMEGTrainer:
             out.append(self.transform_graph_with_scalers(g2))
         return out
 
-    # --------------------------
-    # Train/val split inside train_ds
-    # --------------------------
+    # ---------------- splits / loss ----------------
     def _split_train_val_ds(self, train_ds):
         tcfg = self.cfg["train"]
         frac = float(tcfg.get("es_val_frac", 0.10))
@@ -242,22 +215,21 @@ class NUTMEGTrainer:
         y = np.array([int(train_ds[i].y.item()) for i in range(len(train_ds))], dtype=int)
 
         try:
-            tr_i, va_i = train_test_split(idx, test_size=frac, random_state=seed, shuffle=True, stratify=y)
+            tr_i, va_i = train_test_split(idx, test_size=frac, random_state=seed,
+                                          shuffle=True, stratify=y)
         except Exception:
-            tr_i, va_i = train_test_split(idx, test_size=frac, random_state=seed, shuffle=True, stratify=None)
+            tr_i, va_i = train_test_split(idx, test_size=frac, random_state=seed,
+                                          shuffle=True, stratify=None)
 
         tr_ds = Subset(train_ds, tr_i.tolist())
         va_ds = Subset(train_ds, va_i.tolist())
 
         y_tr = np.array([int(tr_ds[i].y.item()) for i in range(len(tr_ds))], dtype=int)
         self.class_ids_ = sorted(np.unique(y_tr).tolist())
-        self.class_names_ = [self._infer_target_names(max(self.class_ids_) + 1)[cid] for cid in self.class_ids_]
-
+        names = self._infer_target_names(max(self.class_ids_) + 1)
+        self.class_names_ = [names[cid] for cid in self.class_ids_]
         return tr_ds, va_ds
 
-    # --------------------------
-    # Loss/optimizer from train subset
-    # --------------------------
     def _make_class_weights_from_ds(self, num_classes, ds):
         y_train = np.array([int(ds[i].y.item()) for i in range(len(ds))], dtype=int)
         present = np.unique(y_train)
@@ -269,7 +241,6 @@ class NUTMEGTrainer:
     def _rebuild_classifier_if_needed(self, num_classes_new: int):
         if int(self.model.C) == int(num_classes_new):
             return
-
         self.model = self.model_ctor(**self._model_kwargs(num_classes=num_classes_new)).to(self.device)
         self._log(f"[model] rebuilt for num_classes={num_classes_new}")
 
@@ -278,7 +249,6 @@ class NUTMEGTrainer:
 
         num_classes = self._infer_num_classes_from_ds(train_ds_internal)
         self._rebuild_classifier_if_needed(num_classes)
-
         cw = self._make_class_weights_from_ds(num_classes, train_ds_internal)
 
         loss_name = str(tcfg.get("loss_name", "ce")).lower()
@@ -301,14 +271,9 @@ class NUTMEGTrainer:
 
         self._log(f"[optim] {opt_name} lr={lr} wd={wd} label_smooth={label_smooth} num_classes={num_classes}")
 
-    # --------------------------
-    # Core loop
-    # --------------------------
+    # ---------------- loop ----------------
     def _run_loader(self, loader, *, train: bool):
-        if train:
-            self.model.train()
-        else:
-            self.model.eval()
+        self.model.train() if train else self.model.eval()
 
         total_loss, n_seen = 0.0, 0
         y_true, y_pred = [], []
@@ -320,7 +285,7 @@ class NUTMEGTrainer:
                 self.optimizer.zero_grad(set_to_none=True)
 
             with torch.set_grad_enabled(train):
-                logits, *_ = self.model(data)  
+                logits, *_ = self.model(data)
                 y = data.y.view(-1).long()
                 loss = self.criterion(logits, y)
 
@@ -337,12 +302,11 @@ class NUTMEGTrainer:
             y_true.extend(y.detach().cpu().numpy())
             y_pred.extend(logits.argmax(-1).detach().cpu().numpy())
 
-        y_true = np.asarray(y_true)
-        y_pred = np.asarray(y_pred)
+        y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
 
         if y_true.size == 0:
-            return {"loss": float("nan"), "accuracy": float("nan"), "bal_acc": float("nan"), "macro_f1": float("nan"),
-                    "y_true": y_true, "y_pred": y_pred}
+            return {"loss": float("nan"), "accuracy": float("nan"), "bal_acc": float("nan"),
+                    "macro_f1": float("nan"), "y_true": y_true, "y_pred": y_pred}
 
         return {
             "loss": total_loss / max(1, n_seen),
@@ -353,52 +317,41 @@ class NUTMEGTrainer:
             "y_pred": y_pred,
         }
 
+    # ---------------- saving / plots ----------------
     def _save_history_csv(self, history, path: Path):
-        fields = [
-            "epoch",
-            "train_loss", "train_accuracy", "train_bal_acc", "train_macro_f1",
-            "val_loss", "val_accuracy", "val_bal_acc", "val_macro_f1",
-        ]
+        fields = ["epoch", "train_loss", "train_accuracy", "train_bal_acc", "train_macro_f1",
+                  "val_loss", "val_accuracy", "val_bal_acc", "val_macro_f1"]
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
             for row in history:
-                ep = row["epoch"]
-                tr = row["train"]
-                va = row["val"]
+                tr, va = row["train"], row["val"]
                 w.writerow({
-                    "epoch": ep,
-                    "train_loss": tr["loss"], "train_accuracy": tr["accuracy"], "train_bal_acc": tr["bal_acc"], "train_macro_f1": tr["macro_f1"],
-                    "val_loss": va["loss"], "val_accuracy": va["accuracy"], "val_bal_acc": va["bal_acc"], "val_macro_f1": va["macro_f1"],
+                    "epoch": row["epoch"],
+                    "train_loss": tr["loss"], "train_accuracy": tr["accuracy"],
+                    "train_bal_acc": tr["bal_acc"], "train_macro_f1": tr["macro_f1"],
+                    "val_loss": va["loss"], "val_accuracy": va["accuracy"],
+                    "val_bal_acc": va["bal_acc"], "val_macro_f1": va["macro_f1"],
                 })
 
     def _plot_training_curves(self, history, out_path: Path):
         epochs = [h["epoch"] for h in history]
-        tr_loss = [h["train"]["loss"] for h in history]
-        va_loss = [h["val"]["loss"] for h in history]
-        tr_f1 = [h["train"]["macro_f1"] for h in history]
-        va_f1 = [h["val"]["macro_f1"] for h in history]
-
         fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-        axes[0].plot(epochs, tr_loss, label="Train Loss")
-        axes[0].plot(epochs, va_loss, label="Val Loss")
+        axes[0].plot(epochs, [h["train"]["loss"] for h in history], label="Train Loss")
+        axes[0].plot(epochs, [h["val"]["loss"] for h in history], label="Val Loss")
         axes[0].set_title("Training vs Validation Loss")
-        axes[0].set_xlabel("Epoch")
-        axes[0].set_ylabel("Loss")
-        axes[0].legend()
+        axes[0].set_xlabel("Epoch"); axes[0].set_ylabel("Loss"); axes[0].legend()
 
-        axes[1].plot(epochs, tr_f1, label="Train Macro-F1")
-        axes[1].plot(epochs, va_f1, label="Val Macro-F1")
+        axes[1].plot(epochs, [h["train"]["macro_f1"] for h in history], label="Train Macro-F1")
+        axes[1].plot(epochs, [h["val"]["macro_f1"] for h in history], label="Val Macro-F1")
         axes[1].set_title("Training vs Validation Macro-F1")
-        axes[1].set_xlabel("Epoch")
-        axes[1].set_ylabel("Macro-F1")
-        axes[1].legend()
+        axes[1].set_xlabel("Epoch"); axes[1].set_ylabel("Macro-F1"); axes[1].legend()
 
         fig.tight_layout()
         fig.savefig(out_path)
         plt.close(fig)
 
-    def _save_confusion_matrix_plot(self, y_true, y_pred, out_path: Path, title: str, labels, display_labels):
+    def _save_confusion_matrix_plot(self, y_true, y_pred, out_path: Path, title, labels, display_labels):
         cm = confusion_matrix(y_true, y_pred, labels=labels)
         disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=display_labels)
         fig, ax = plt.subplots(figsize=(10, 8))
@@ -408,13 +361,38 @@ class NUTMEGTrainer:
         fig.savefig(out_path)
         plt.close(fig)
 
-    # --------------------------
+    def _save_per_class_metrics_plot(self, report_dict, out_path: Path, title="Per-class metrics"):
+        labels, precision, recall, f1 = [], [], [], []
+        for k, v in report_dict.items():
+            if k in ("accuracy", "macro avg", "weighted avg"):
+                continue
+            if isinstance(v, dict) and {"precision", "recall", "f1-score"} <= set(v):
+                labels.append(str(k))
+                precision.append(float(v["precision"]))
+                recall.append(float(v["recall"]))
+                f1.append(float(v["f1-score"]))
+
+        if not labels:
+            return
+
+        x = np.arange(len(labels))
+        width = 0.25
+        fig, ax = plt.subplots(figsize=(max(10, 0.9 * len(labels)), 6))
+        ax.bar(x - width, precision, width, label="precision")
+        ax.bar(x, recall, width, label="recall")
+        ax.bar(x + width, f1, width, label="f1-score")
+        ax.set_title(title)
+        ax.set_ylabel("Score")
+        ax.set_ylim(0.0, 1.05)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=45, ha="right")
+        ax.legend(loc="upper left")
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=200, bbox_inches="tight")
+        plt.close(fig)
+
+    # ---------------- public API ----------------
     def train(self, train_ds, *, epochs=None):
-        """
-        Input: train_ds (Subset or Dataset)
-        Output folders:
-          - training/<run_id>/ : logs, csv, curves, weights, summary
-        """
         tcfg = self.cfg["train"]
         max_epochs = int(epochs or tcfg.get("max_epochs", 30))
         patience = int(tcfg.get("patience", 5))
@@ -424,20 +402,17 @@ class NUTMEGTrainer:
         tr_ds, va_ds = self._split_train_val_ds(train_ds)
         self._log(f"[split] train={len(tr_ds)} val={len(va_ds)} (from train_ds={len(train_ds)})")
 
-        # scalers fit on internal train split only 
         self.fit_scalers(tr_ds)
-
-        # build loss/opt using internal train subset
         self._build_criterion_optimizer(tr_ds)
 
-        # materialize
         tr_graphs = self._materialize_graphs_from_ds(tr_ds)
         va_graphs = self._materialize_graphs_from_ds(va_ds)
 
+        pin = self.device.type == "cuda"
         tr_loader = DataLoader(ListDataset(tr_graphs), batch_size=bs, shuffle=True,
-                               num_workers=0, pin_memory=(self.device.type == "cuda"), persistent_workers=False)
+                               num_workers=0, pin_memory=pin, persistent_workers=False)
         va_loader = DataLoader(ListDataset(va_graphs), batch_size=bs, shuffle=False,
-                               num_workers=0, pin_memory=(self.device.type == "cuda"), persistent_workers=False)
+                               num_workers=0, pin_memory=pin, persistent_workers=False)
 
         best_f1, best_loss = -1e18, 1e18
         no_improve = 0
@@ -445,22 +420,23 @@ class NUTMEGTrainer:
         self.best_epoch = -1
         self.history = []
 
-        self._log(f"[train] max_epochs={max_epochs} patience={patience} min_delta={min_delta} batch_size={bs}")
+        self._log(f"[train] max_epochs={max_epochs} patience={patience} "
+                  f"min_delta={min_delta} batch_size={bs}")
 
         for ep in range(1, max_epochs + 1):
             tr = self._run_loader(tr_loader, train=True)
             va = self._run_loader(va_loader, train=False)
 
-            improved = (va["macro_f1"] > best_f1 + min_delta) or \
-                       (abs(va["macro_f1"] - best_f1) <= min_delta and va["loss"] < best_loss - 1e-6)
+            improved = (va["macro_f1"] > best_f1 + min_delta) or (
+                abs(va["macro_f1"] - best_f1) <= min_delta and va["loss"] < best_loss - 1e-6)
 
             self.history.append({"epoch": ep, "train": tr, "val": va})
 
             self._log(
-                f"[ep {ep:03d}] "
-                f"tr loss={tr['loss']:.4f} acc={tr['accuracy']:.3f} bal={tr['bal_acc']:.3f} f1={tr['macro_f1']:.3f} | "
-                f"va loss={va['loss']:.4f} acc={va['accuracy']:.3f} bal={va['bal_acc']:.3f} f1={va['macro_f1']:.3f}"
-                + (" *" if improved else "")
+                f"[ep {ep:03d}] tr loss={tr['loss']:.4f} acc={tr['accuracy']:.3f} "
+                f"bal={tr['bal_acc']:.3f} f1={tr['macro_f1']:.3f} | "
+                f"va loss={va['loss']:.4f} acc={va['accuracy']:.3f} "
+                f"bal={va['bal_acc']:.3f} f1={va['macro_f1']:.3f}" + (" *" if improved else "")
             )
 
             if improved:
@@ -472,7 +448,8 @@ class NUTMEGTrainer:
                 no_improve += 1
 
             if no_improve >= patience:
-                self._log(f"[early_stop] at epoch={ep} best_epoch={self.best_epoch} best_val_f1={best_f1:.4f}")
+                self._log(f"[early_stop] at epoch={ep} best_epoch={self.best_epoch} "
+                          f"best_val_f1={best_f1:.4f}")
                 break
 
         if self.best_state_dict is not None:
@@ -488,19 +465,20 @@ class NUTMEGTrainer:
         if self.history:
             self._plot_training_curves(self.history, curves_path)
 
-        best_row = max(self.history, key=lambda r: r["val"]["macro_f1"]) if self.history else None
+        best_row = next((r for r in self.history if r["epoch"] == self.best_epoch), None)
         best_val = best_row["val"] if best_row else {}
 
         summary = {
             "run_id": self.run_id,
             "best_epoch": int(self.best_epoch),
+            "target_node_types": self._target_node_types(),
             "best_val": {k: float(v) for k, v in best_val.items() if k not in ("y_true", "y_pred")},
             "paths": {
                 "train_log": str(self.log_path),
                 "history_csv": str(hist_csv_path),
                 "training_curves_png": str(curves_path),
                 "best_state_dict": str(weights_path),
-            }
+            },
         }
         (self.train_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -508,95 +486,36 @@ class NUTMEGTrainer:
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
-        return FitResult(best_epoch=self.best_epoch, best_val=best_val, history=self.history, paths=summary["paths"])
-
-    @torch.no_grad()
-    def _save_per_class_metrics_plot(self, report_dict, out_path: Path, title="Per-class metrics"):
-        class_keys = [k for k in report_dict.keys() if k not in ("accuracy", "macro avg", "weighted avg")]
-
-        labels, precision, recall, f1 = [], [], [], []
-        for k in class_keys:
-            v = report_dict.get(k, {})
-            if isinstance(v, dict) and ("precision" in v) and ("recall" in v) and ("f1-score" in v):
-                labels.append(str(k))
-                precision.append(float(v["precision"]))
-                recall.append(float(v["recall"]))
-                f1.append(float(v["f1-score"]))
-
-        if not labels:
-            return
-
-        x = np.arange(len(labels))
-        width = 0.25
-
-        fig, ax = plt.subplots(figsize=(max(10, 0.9 * len(labels)), 6))
-        ax.bar(x - width, precision, width, label="precision")
-        ax.bar(x,         recall,    width, label="recall")
-        ax.bar(x + width, f1,        width, label="f1-score")
-
-        ax.set_title(title)
-        ax.set_ylabel("Score")
-        ax.set_ylim(0.0, 1.05)
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels, rotation=45, ha="right")
-        ax.legend(loc="upper left")
-
-        fig.tight_layout()
-        fig.savefig(out_path, dpi=200, bbox_inches="tight")
-        plt.close(fig)
+        return FitResult(best_epoch=self.best_epoch, best_val=best_val,
+                         history=self.history, paths=summary["paths"])
 
     @torch.no_grad()
     def evaluate(self, test_ds):
-        """
-        Input: test_ds (Subset or Dataset)
-        Output folder:
-        - plots/<run_id>/ : classification report, confusion matrix, test metrics, per-class metrics plot
-        """
         bs = int(self.cfg["train"].get("train_batch_size", 64))
 
         test_graphs = self._materialize_graphs_from_ds(test_ds)
-        test_loader = DataLoader(
-            ListDataset(test_graphs),
-            batch_size=bs,
-            shuffle=False,
-            num_workers=0,
-            pin_memory=(self.device.type == "cuda"),
-            persistent_workers=False,
-        )
+        test_loader = DataLoader(ListDataset(test_graphs), batch_size=bs, shuffle=False,
+                                 num_workers=0, pin_memory=(self.device.type == "cuda"),
+                                 persistent_workers=False)
 
         m = self._run_loader(test_loader, train=False)
 
         labels = self.class_ids_
         target_names = self.class_names_
 
-        rep_txt = classification_report(
-            m["y_true"], m["y_pred"],
-            labels=labels,
-            target_names=target_names,
-            digits=4,
-            zero_division=0
-     )
-        rep_dict = classification_report(
-            m["y_true"], m["y_pred"],
-            labels=labels,
-            target_names=target_names,
-            output_dict=True,
-            zero_division=0
-        )
+        rep_txt = classification_report(m["y_true"], m["y_pred"], labels=labels,
+                                        target_names=target_names, digits=4, zero_division=0)
+        rep_dict = classification_report(m["y_true"], m["y_pred"], labels=labels,
+                                         target_names=target_names, output_dict=True, zero_division=0)
 
         (self.plots_dir / "classification_report.txt").write_text(rep_txt, encoding="utf-8")
         (self.plots_dir / "classification_report.json").write_text(json.dumps(rep_dict, indent=2), encoding="utf-8")
 
         cm_path = self.plots_dir / "confusion_matrix.png"
-        self._save_confusion_matrix_plot(
-            m["y_true"], m["y_pred"],
-            cm_path,
-            title="Confusion Matrix",
-            labels=labels,
-            display_labels=target_names
-        )
+        self._save_confusion_matrix_plot(m["y_true"], m["y_pred"], cm_path,
+                                         title="Confusion Matrix", labels=labels,
+                                         display_labels=target_names)
 
-        # per-class metrics 
         per_class_path = self.plots_dir / "per_class_metrics.png"
         self._save_per_class_metrics_plot(rep_dict, per_class_path, title="Per-class metrics")
 
@@ -614,12 +533,9 @@ class NUTMEGTrainer:
                 "classification_report_json": str(self.plots_dir / "classification_report.json"),
                 "confusion_matrix_png": str(cm_path),
                 "per_class_metrics_png": str(per_class_path),
-            }
+            },
         }
-
         (self.plots_dir / "test_metrics.json").write_text(json.dumps(test_metrics, indent=2), encoding="utf-8")
 
         self._log(f"[eval] saved plots to {self.plots_dir}")
-
-
-        return test_metrics 
+        return test_metrics

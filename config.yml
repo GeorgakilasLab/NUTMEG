@@ -1,0 +1,55 @@
+# NUTMEG configuration
+# Three sections: graph (what to classify from), model (architecture), train (training loop).
+
+graph:
+  # Node types the classifier reads. Names are case-sensitive.
+  #   "all"            -> every node type in the graph
+  #   [gene, TF]       -> only the listed types
+  #   gene             -> a single type
+  target_node_types: [gene] 
+
+  # Number of message-passing layers. 2 means information travels up to 2 edges.
+  num_layers: 2
+
+  # Edge types to use. null = all edge types found in the data.
+  # To restrict: a list of [source, "edge", destination], e.g.
+  #   edge_types:
+  #     - [TF, edge, CRE]
+  #     - [CRE, edge, gene]
+  edge_types: null
+
+model:
+  # Embedding size. Must be divisible by heads.
+  hidden_dim: 24
+
+  # Attention heads per edge type.
+  heads: 2
+
+  # Dropout rate, also applied to the attention weights.
+  dropout: 0.3
+
+  # Hidden size of the small per-node scorer (one scorer per target type).
+  per_target_hidden: 24
+
+train:
+  # adam or adamw
+  optimizer: adam
+  lr: 0.001
+  weight_decay: 0.0005
+
+  # Only "ce" (cross-entropy, class-weighted) is implemented.
+  loss_name: ce
+  label_smooth_train: 0.05
+
+  # Training length and early stopping (on validation macro-F1).
+  max_epochs: 30
+  patience: 5          # stop after this many epochs without improvement
+  min_delta: 0.001     # smallest change that counts as an improvement
+
+  train_batch_size: 64
+  grad_clip_norm: 2.0
+
+  # Share of the training set held out for early stopping.
+  es_val_frac: 0.05
+
+  seed: 12345

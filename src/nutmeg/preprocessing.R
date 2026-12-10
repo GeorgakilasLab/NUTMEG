@@ -1263,10 +1263,11 @@ GRNPrep <- R6Class(
           )
         ))
 
-        gene_ids <- sort(unique(c(tp$tf, pg$gene)))
+        tf_ids <- sort(unique(tp$tf))
+        gene_ids <- sort(setdiff(unique(pg$gene), tf_ids))
         cre_ids <- sort(unique(c(tp$peak, pg$peak)))
 
-        if (length(intersect(gene_ids, cre_ids))) {
+        if (length(intersect(c(gene_ids, tf_ids), cre_ids))) {
           stop(
             "[grn_exports] Gene and CRE identifiers must not collide."
           )
@@ -1280,9 +1281,8 @@ GRNPrep <- R6Class(
           is_directional = rep(TRUE, nrow(paths))
         ))
 
-        gene_ids <- sort(
-          unique(c(edges$left_node, edges$right_node))
-        )
+        tf_ids <- sort(unique(paths$tf))
+        gene_ids <- sort(setdiff(unique(paths$gene), tf_ids))
 
         cre_ids <- character()
       }
@@ -1411,29 +1411,28 @@ GRNPrep <- R6Class(
 
       gene_ids <- available_genes
 
-      tf_ids <- unique(tp$tf)
-      target_ids <- unique(pg$gene)
-
-      gene_subtypes <- setNames(
-        vapply(
-          gene_ids,
-          function(gene_id) {
-            roles <- character()
-
-            if (gene_id %in% tf_ids) {
-              roles <- c(roles, "TF")
-            }
-
-            if (gene_id %in% target_ids) {
-              roles <- c(roles, "target")
-            }
-
-            paste(roles, collapse = "|")
-          },
-          character(1)
-        ),
-        gene_ids
+      available_tfs <- Reduce(
+        intersect,
+        list(
+          tf_ids,
+          rownames(rna_raw),
+          rownames(rna_norm)
+        )
       )
+
+      if (length(setdiff(tf_ids, available_tfs))) {
+        warning(
+          "[grn_exports] Excluding ",
+          length(setdiff(tf_ids, available_tfs)),
+          " TFs without both raw and normalized measurements."
+        )
+      }
+
+      tf_ids <- available_tfs
+
+      # Node subtypes are empty for gene and TF nodes.
+      gene_subtypes <- setNames(rep("", length(gene_ids)), gene_ids)
+      tf_subtypes <- setNames(rep("", length(tf_ids)), tf_ids)
 
       # ATAC measurements.
       if (self$mode == "MULTIOME") {
@@ -1633,6 +1632,15 @@ GRNPrep <- R6Class(
         ids = gene_ids,
         node_type = "gene",
         subtypes = gene_subtypes,
+        feature_name = "rna_sct_data"
+      )
+
+      append_observations(
+        raw = rna_raw,
+        normalized = rna_norm,
+        ids = tf_ids,
+        node_type = "TF",
+        subtypes = tf_subtypes,
         feature_name = "rna_sct_data"
       )
 

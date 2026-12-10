@@ -1,163 +1,264 @@
+
 import torch
 import torch.nn as nn
 from torch_geometric.nn import GATConv, Linear
 
+
 class NUTMEG(nn.Module):
+    """
+    General heterogeneous NUTMEG.
 
+    Each layer runs edge-level attention for every edge type, applies a learned
+    relation-level weight over the relations that point to the same destination
+    node type, and updates the destination embeddings. After the last layer,
+    every target node type is scored node by node (one MLP per type). The
+    scores of all target types are concatenated and classified.
 
-    def __init__(self,
-                 hidden_dim: int,
-                 num_classes: int,
-                 num_genes: int,
-                 *,
-                 mode: str = "multiome",
-                 heads: int = 1,
-                 dropout: float = 0.0,
-                 per_gene_hidden: int = None,       
-                 include_presence_bit: bool = True,
-                 return_intermediates: bool = False):        
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_classes: int,
+        num_targets: dict,
+        *,
+        node_types,
+        edge_types,
+        target_node_types,
+        num_layers: int = 2,
+        heads: int = 1,
+        dropout: float = 0.0,
+        per_target_hidden: int = None,
+        target_global_ids: dict = None,
+    ):
         super().__init__()
         assert hidden_dim % heads == 0, "hidden_dim must be divisible by heads"
-        assert mode in ["multiome", "rna_only"]
-        
-        self.H = hidden_dim
-        self.G = num_genes
-        self.C = num_classes
-        self.mode = mode
-       
 
-        if per_gene_hidden is None:
-            per_gene_hidden = max(8, hidden_dim // 2)
+        self.H = int(hidden_dim)
+        self.C = int(num_classes)
+        self.node_types = [str(t) for t in node_types]
+        self.edge_types = [tuple(str(x) for x in et) for et in edge_types]
+        self.target_types = [str(t) for t in target_node_types]
+        self.num_layers = int(num_layers)
 
-        self.return_intermediates = return_intermediates
-        self.include_presence_bit = include_presence_bit
+        for t in self.target_types:
+            if t not in self.node_types:
+                raise ValueError(f"Target node type {t!r} not in node_types")
+            if t not in num_targets:
+                raise ValueError(f"num_targets missing for target type {t!r}")
 
-        per_head = hidden_dim // heads
-        self.act  = nn.ELU()
-        self.drop = nn.Dropout(dropout) if (dropout is not None and dropout > 0) else nn.Identity()
+        self.G = {t: int(num_targets[t]) for t in self.target_types}
+        self.offsets, off = {}, 0
+        for t in self.target_types:
+            self.offsets[t] = off
+            off += self.G[t]
+        self.G_total = off
 
-        # Residual projections 
-        self.proj_gene_in = Linear(-1, hidden_dim, bias=False)
+        per_head = self.H // heads
+        self.act = nn.ELU()
+        self.drop = nn.Dropout(dropout) if dropout and dropout > 0 else nn.Identity()
 
-        if mode == "multiome":
-            self.proj_cre_in  = Linear(-1, hidden_dim, bias=False)
+        self.proj_in = nn.ModuleDict({t: Linear(-1, self.H, bias=False) for t in self.node_types})
 
-            # Two GAT hops
-            self.gene_to_cre = GATConv((-1, -1), per_head, heads=heads, concat=True,
-                                   add_self_loops=False, dropout=dropout)
-            self.cre_to_gene = GATConv((-1, -1), per_head, heads=heads, concat=True,
-                                   add_self_loops=False, dropout=dropout)
+        self.convs = nn.ModuleList([
+            nn.ModuleDict({
+                str(et): GATConv(
+                    (-1, -1), per_head, heads=heads, concat=True,
+                    add_self_loops=False, dropout=dropout, aggr="mean",
+                )
+                for et in self.edge_types
+            })
+            for _ in range(self.num_layers)
+        ])
 
-            self.norm_cre  = nn.LayerNorm(hidden_dim)
+        self.norms = nn.ModuleList([
+            nn.ModuleDict({t: nn.LayerNorm(self.H) for t in self.node_types})
+            for _ in range(self.num_layers)
+        ])
 
-        else:
-            self.gene_to_gene = GATConv((-1, -1), hidden_dim, heads=1, concat=False,
-                                        add_self_loops=False, dropout=dropout)
-        
-        self.norm_gene = nn.LayerNorm(hidden_dim)
+        self.in_edges = {t: [] for t in self.node_types}
+        for et in self.edge_types:
+            self.in_edges[et[2]].append(et)
+        self.edge_pos = {
+            dst: {et: i for i, et in enumerate(ets)} for dst, ets in self.in_edges.items()
+        }
 
-        # -------- Per-gene MLP projector: [H(+1)] -> 1 --------
-        in_dim = hidden_dim + (1 if include_presence_bit else 0)
-        self.per_gene_mlp = nn.Sequential(
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, per_gene_hidden, bias=True),
-            nn.ELU(),
-            nn.Dropout(dropout) if (dropout is not None and dropout > 0) else nn.Identity(),
-            nn.Linear(per_gene_hidden, 1, bias=True),
-        )
+        self.relation_logits = nn.ParameterDict({
+            dst: nn.Parameter(torch.zeros(self.num_layers, len(ets)))
+            for dst, ets in self.in_edges.items() if ets
+        })
 
-        # -------- Classifier over genes: [G] -> [C] --------
-        self.classifier = Linear(self.G, self.C, bias=True)
+        self.gid_slot = {t: i for i, t in enumerate(self.target_types)}
+        for t, i in self.gid_slot.items():
+            gids = None if target_global_ids is None else target_global_ids.get(t)
+            if gids is not None:
+                tg = torch.as_tensor(gids, dtype=torch.long)
+                if tg.numel() != self.G[t]:
+                    raise ValueError(f"target_global_ids[{t!r}] has {tg.numel()} entries, expected {self.G[t]}")
+                order = torch.argsort(tg)
+                self.register_buffer(f"gid_sorted_{i}", tg[order])
+                self.register_buffer(f"gid_local_{i}", order)
+            else:
+                self.register_buffer(f"gid_sorted_{i}", torch.empty(0, dtype=torch.long))
+                self.register_buffer(f"gid_local_{i}", torch.empty(0, dtype=torch.long))
 
+        if per_target_hidden is None:
+            per_target_hidden = max(8, self.H // 2)
 
-    # scatter to [B,G,H]
-    def _dense_scatter_embeddings(self, x: torch.Tensor, b: torch.Tensor, gidx: torch.Tensor, B: int):
-        N, H = x.size(0), x.size(1)
-        out_flat = x.new_zeros(B * self.G * H)                  
-        base = b * (self.G * H) + gidx * H                      
-        ch   = torch.arange(H, device=x.device).view(1, H)      
-        idx  = base.unsqueeze(1) + ch                           
+        in_dim = self.H + 1
+        self.scorers = nn.ModuleDict({
+            t: nn.Sequential(
+                nn.LayerNorm(in_dim),
+                nn.Linear(in_dim, int(per_target_hidden), bias=True),
+                nn.ELU(),
+                nn.Dropout(dropout) if dropout and dropout > 0 else nn.Identity(),
+                nn.Linear(int(per_target_hidden), 1, bias=True),
+            )
+            for t in self.target_types
+        })
+
+        # Classifier over all target nodes: [G_total] -> [C].
+        self.classifier = Linear(self.G_total, self.C, bias=True)
+
+    @staticmethod
+    def _dense_scatter_embeddings(x, b, gidx, B, G):
+        H = x.size(1)
+        out_flat = x.new_zeros(B * G * H)
+        base = b * (G * H) + gidx * H
+        ch = torch.arange(H, device=x.device).view(1, H)
+        idx = base.unsqueeze(1) + ch
         out_flat.index_add_(0, idx.reshape(-1), x.reshape(-1))
-        return out_flat.view(B, self.G, H)                      
-    
+        return out_flat.view(B, G, H)
+
+    def _resolve_target_indices(self, data, t, n_nodes, device):
+        kept_idx = getattr(data[t], "kept_idx", None)
+        if kept_idx is not None:
+            return kept_idx.long()
+
+        i = self.gid_slot[t]
+        sorted_ids = getattr(self, f"gid_sorted_{i}")
+        local = getattr(self, f"gid_local_{i}")
+        gid = getattr(data[t], "global_id", None)
+        if gid is not None and sorted_ids.numel() > 0:
+            gid = gid.to(sorted_ids.device)
+            pos = torch.searchsorted(sorted_ids, gid).clamp(max=sorted_ids.numel() - 1)
+            if not torch.equal(sorted_ids[pos], gid):
+                raise ValueError(f"Some {t!r} global_id values are not in target_global_ids")
+            return local[pos].long()
+
+        return torch.arange(n_nodes, device=device, dtype=torch.long)
+
+    def _num_graphs(self, data):
+        try:
+            n = getattr(data, "num_graphs", None)
+            if n is not None:
+                return int(n)
+        except Exception:
+            pass
+        best = 0
+        for t in data.node_types:
+            b = getattr(data[t], "batch", None)
+            if b is not None and b.numel():
+                best = max(best, int(b.max().item()) + 1)
+        return max(best, 1)
+
     def forward(self, data):
-        # Node features
-        tf_feats   = data['gene'].tf_feats.float()
-        gene_feats = data['gene'].gene_feats.float()
-        
-        # Batch ids
-        gene_batch = getattr(data['gene'], 'batch', None)
-        if gene_batch is None or gene_batch.numel() == 0:
-            gene_batch = torch.zeros(gene_x.size(0), dtype=torch.long, device=gene_x.device)
-        B = int(gene_batch.max().item()) + 1 if gene_batch.numel() else 1
+        h = {}
+        for t in data.node_types:
+            x = data[t].x.float()
+            h[t] = self.proj_in[str(t)](x) if x.size(0) else x.new_zeros((0, self.H))
 
-        if self.mode == "multiome":
-            cre_in     = data['cre'].x.float()
-            ei_g2c = data['gene','binds','cre'].edge_index
-            ei_c2g = data['cre','regulates','gene'].edge_index
-            
-            cre_msg, (ei_g2c_out, alpha_g2c) = self.gene_to_cre(
-                (tf_feats, cre_in), ei_g2c, return_attention_weights=True
-            )
-            cre_x = self.drop(self.act(self.norm_cre(cre_msg + self.proj_cre_in(cre_in))))
+        edge_attn, relation_attn = {}, {}
 
-            # --- Hop 2: CRE -> Gene ---
-            gene_msg, (ei_c2g_out, alpha_c2g) = self.cre_to_gene(
-                (cre_x, gene_feats), ei_c2g, return_attention_weights=True
-            )
+        for layer_idx in range(self.num_layers):
+            messages = {}
 
-            attn = {
-            "g2c": {"edge_index": ei_g2c_out, "alpha": alpha_g2c},
-            "c2g": {"edge_index": ei_c2g_out, "alpha": alpha_c2g},
-            }
-            
-        else:
-            ei_g2g = data['gene','regulates','gene'].edge_index
+            for et in self.edge_types:
+                src, rel, dst = et
+                if src not in data.node_types or dst not in data.node_types:
+                    continue
+                if data[src].num_nodes == 0 or data[dst].num_nodes == 0:
+                    continue
 
-            gene_msg, (ei_g2g_out, alpha_g2g) = self.gene_to_gene(
-                (tf_feats, gene_feats), ei_g2g, return_attention_weights=True
-            )
+                ei = data[src, rel, dst].edge_index
+                if ei.numel() == 0:
+                    continue
 
-            attn = {
-                "t2g": {"edge_index": ei_g2g_out, "alpha": alpha_g2g},
-            }
-        
-        gene_x = self.drop(self.act(self.norm_gene(gene_msg + self.proj_gene_in(gene_feats))))  
+                msg, (ei_out, alpha) = self.convs[layer_idx][str(et)](
+                    (h[src], h[dst]), ei, return_attention_weights=True
+                )
+                messages.setdefault(dst, {})[et] = msg
+                edge_attn[f"L{layer_idx}:{src}-[{rel}]->{dst}"] = {
+                    "edge_index": ei_out,
+                    "alpha": alpha,
+                }
 
+            for dst, et_msgs in messages.items():
+                if h[dst].size(0) == 0:
+                    continue
 
-        # Keep only targets 
-        is_target = getattr(data['gene'], 'is_target', None)
-        if is_target is not None and is_target.view(-1).bool().any():
-            mask_nodes = is_target.view(-1).bool()
-        else:
-            mask_nodes = torch.ones(gene_x.size(0), dtype=torch.bool, device=gene_x.device)
+                ets = list(et_msgs.keys())
+                idxs = [self.edge_pos[dst][et] for et in ets]
+                beta = torch.softmax(self.relation_logits[dst][layer_idx, idxs], dim=0)
 
-        # Dense align to [B,G,H]
-        x    = gene_x[mask_nodes]
-        b    = gene_batch[mask_nodes]
-        gidx = data['gene'].kept_idx[mask_nodes].long()               
-        assert gidx.min() >= 0 and gidx.max() < self.G, "kept_idx out of [0..G-1]"
-        aligned = self._dense_scatter_embeddings(x, b, gidx, B)       
+                msg = torch.stack(
+                    [beta[i] * et_msgs[et] for i, et in enumerate(ets)], dim=0
+                ).sum(dim=0)
 
-        # Presence mask (1 if gene exists in this cell, else 0)
-        presence = (aligned.abs().sum(dim=-1) > 0).float()            
+                h[dst] = self.drop(self.act(self.norms[layer_idx][dst](msg + h[dst])))
 
-        # ---- Per-gene MLP to scalar scores ----
-        aligned_in = torch.cat([aligned, presence.unsqueeze(-1)], dim=-1) \
-                     if self.include_presence_bit else aligned          
-        scores = self.per_gene_mlp(aligned_in).squeeze(-1)              
-        scores = scores * presence                                      
+                relation_attn[f"L{layer_idx}:{dst}"] = {
+                    str(et): float(beta[i].detach().cpu()) for i, et in enumerate(ets)
+                }
 
-        # ---- classifier across genes ----
-        logits = self.classifier(scores)                                 
+        B = self._num_graphs(data)
+        device = next(self.parameters()).device
 
-        if self.return_intermediates:
-            pack = {
-                "aligned":    aligned,     
-                "presence":   presence,    
-                "aligned_in": aligned_in,  
-            }
-            return logits, scores, attn, pack
+        scores_parts = []
+        aligned_d, presence_d, aligned_in_d = {}, {}, {}
 
+        for t in self.target_types:
+            G = self.G[t]
 
-        return logits, scores, attn
+            if t not in h or h[t].size(0) == 0:
+                scores_parts.append(torch.zeros(B, G, device=device))
+                presence_d[t] = torch.zeros(B, G, device=device)
+                continue
+
+            target_x = h[t]
+            tb = getattr(data[t], "batch", None)
+            if tb is None or tb.numel() == 0:
+                tb = torch.zeros(target_x.size(0), dtype=torch.long, device=target_x.device)
+
+            is_target = getattr(data[t], "is_target", None)
+            if is_target is not None and is_target.view(-1).bool().any():
+                mask = is_target.view(-1).bool()
+            else:
+                mask = torch.ones(target_x.size(0), dtype=torch.bool, device=target_x.device)
+
+            gidx_all = self._resolve_target_indices(data, t, target_x.size(0), target_x.device)
+            gidx = gidx_all[mask].long()
+            assert gidx.numel() == 0 or (gidx.min() >= 0 and gidx.max() < G), \
+                f"kept_idx out of range for {t!r}"
+
+            aligned = self._dense_scatter_embeddings(target_x[mask], tb[mask], gidx, B, G)
+            presence = (aligned.abs().sum(dim=-1) > 0).float()
+            aligned_in = torch.cat([aligned, presence.unsqueeze(-1)], dim=-1)
+
+            s = self.scorers[t](aligned_in).squeeze(-1) * presence
+            scores_parts.append(s)
+
+            aligned_d[t], presence_d[t], aligned_in_d[t] = aligned, presence, aligned_in
+
+        scores = torch.cat(scores_parts, dim=1)
+        logits = self.classifier(scores)
+
+        attn = {"edge": edge_attn, "relation": relation_attn}
+        pack = {
+            "aligned": aligned_d,
+            "presence": presence_d,
+            "aligned_in": aligned_in_d,
+            "offsets": dict(self.offsets),
+        }
+
+        return logits, scores, attn, pack
